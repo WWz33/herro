@@ -58,8 +58,17 @@ jobs:
           UP="${{ steps.diff.outputs.up }}"
 
           # 只同步上游源码白名单；保留本仓库自己的 .github / model / 构建脚本 / .gitignore / README / Dockerfile / def。
-          git archive upstream/main src Cargo.toml scripts resources demo LICENSE.txt \
-            | tar -x -C .
+          # 上游删掉的白名单路径本地一并删，避免 git archive pathspec 报错卡死同步。
+          paths=(src Cargo.toml scripts resources demo LICENSE.txt)
+          existing=()
+          for p in "${paths[@]}"; do
+            if git cat-file -e "upstream/main:$p" 2>/dev/null; then
+              existing+=("$p")
+            else
+              rm -rf "$p"
+            fi
+          done
+          git archive upstream/main "${existing[@]}" | tar -x -C .
 
           echo "$UP" > .github/upstream-sha
 
