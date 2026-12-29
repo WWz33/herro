@@ -1,35 +1,48 @@
-use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+#[cfg(not(any(feature = "inference", feature = "features")))]
+compile_error!("enable at least one of the `inference` or `features` Cargo features");
+
+use crossbeam_channel::{bounded, unbounded};
 use features::extract_features;
 
 use haec_io::HAECRecord;
+pub use haec_io::GzipDecoder;
 
-use pbars::{
-    get_parse_reads_spinner, set_parse_reads_spinner_finish, track_progress, PBarNotification,
-};
+use pbars::{get_parse_reads_spinner, set_parse_reads_spinner_finish, track_progress};
 
 use glob::glob;
 use rustc_hash::FxHashSet as HashSet;
 use std::fs::metadata;
-use std::io::Error;
 use std::{
-    fs::File,
-    io,
-    io::{prelude::*, BufWriter},
     path::Path,
     thread::{self},
 };
 
+use crate::overlaps::alignment_reader;
+
+#[cfg(feature = "features")]
+use crate::features::FeatsGenOutput;
+
+#[cfg(feature = "inference")]
+use crossbeam_channel::{Receiver, Sender};
+#[cfg(feature = "inference")]
+use std::{
+    fs::File,
+    io,
+    io::{prelude::*, BufWriter, Error},
+};
+
+#[cfg(feature = "inference")]
 use crate::{
-    consensus::consensus_worker,
-    features::{FeatsGenOutput, InferenceOutput},
-    inference::inference_worker,
-    overlaps::alignment_reader,
+    consensus::consensus_worker, features::InferenceOutput, inference::inference_worker,
+    overlaps::prefetch_first_batch, pbars::PBarNotification,
 };
 
 mod aligners;
+#[cfg(feature = "inference")]
 mod consensus;
 mod features;
 mod haec_io;
+#[cfg(feature = "inference")]
 mod inference;
 mod mm2;
 mod overlaps;
@@ -39,6 +52,7 @@ mod windowing;
 pub(crate) const READS_BATCH_SIZE: usize = 50_000;
 pub(crate) const ALN_CHANNEL_CAPACITY: usize = 50_000;
 pub(crate) const LINE_ENDING: u8 = b'\n';
+#[cfg(feature = "inference")]
 pub(crate) const INFER_CHANNEL_CAP_FACTOR: usize = 2;
 
 pub enum AlnMode<V: AsRef<Path>> {
@@ -47,19 +61,21 @@ pub enum AlnMode<V: AsRef<Path>> {
     Write(V),
 }
 
+#[cfg(feature = "features")]
 pub fn generate_features<T, U, V>(
     reads_path: T,
     output_path: U,
     threads: usize,
     window_size: u32,
     aln_mode: AlnMode<V>,
+    gzip_decoder: GzipDecoder,
 ) where
     T: AsRef<Path> + Send + Sync,
     U: AsRef<Path> + Send + Sync + Clone,
     V: AsRef<Path> + Send,
 {
     // Get fastq reads
-    let reads = parse_reads(&reads_path, window_size, &None, &None);
+    let reads = parse_reads(&reads_path, window_size, &None, &None, gzip_decoder);
     let max_len = reads.iter().map(|r| r.seq.len()).max().unwrap();
 
     let (alns_sender, alns_receiver) = bounded(ALN_CHANNEL_CAPACITY);
@@ -73,6 +89,7 @@ pub fn generate_features<T, U, V>(
                 &None,
                 aln_mode,
                 threads,
+                None,
                 alns_sender,
                 pbar_s,
             )
@@ -110,6 +127,7 @@ pub fn generate_features<T, U, V>(
     });
 }
 
+#[cfg(feature = "inference")]
 pub fn error_correction<T, U, V>(
     reads_path: T,
     model_path: &str,
@@ -120,6 +138,7 @@ pub fn error_correction<T, U, V>(
     devices: Vec<usize>,
     batch_size: usize,
     aln_mode: AlnMode<V>,
+    gzip_decoder: GzipDecoder,
 ) where
     T: AsRef<Path> + Send + Sync,
     U: AsRef<Path> + Send + Sync,
@@ -130,7 +149,12 @@ pub fn error_correction<T, U, V>(
     tch::set_num_threads(1);
 
     let (core, neighbour) = read_cluster(&cluster_path);
-    let reads = parse_reads(&reads_path, window_size, &core, &neighbour);
+    // Decompress the first alignment batch while the reads are parsed
+    let first_batch = match &aln_mode {
+        AlnMode::Read(path) => prefetch_first_batch(path),
+        _ => None,
+    };
+    let reads = parse_reads(&reads_path, window_size, &core, &neighbour, gzip_decoder);
     let max_len = reads.iter().map(|r| r.seq.len()).max().unwrap();
 
     let (alns_sender, alns_receiver) = bounded(ALN_CHANNEL_CAPACITY);
@@ -145,6 +169,7 @@ pub fn error_correction<T, U, V>(
                 &core,
                 aln_mode,
                 threads,
+                first_batch,
                 alns_sender,
                 pbar_s,
             )
@@ -153,7 +178,7 @@ pub fn error_correction<T, U, V>(
 
         for device in devices {
             let (infer_sender, infer_recv) = bounded(INFER_CHANNEL_CAP_FACTOR * threads);
-            let (cons_sender, cons_recv) = unbounded();
+            let (cons_sender, cons_recv) = bounded(INFER_CHANNEL_CAP_FACTOR * threads);
             let writer_s = writer_sender.clone();
 
             for _ in 0..threads {
@@ -205,6 +230,7 @@ pub fn error_correction<T, U, V>(
     });
 }
 
+#[cfg(feature = "inference")]
 fn read_cluster(cluster_path: &&str) -> (Option<HashSet<String>>, Option<HashSet<String>>) {
     if !cluster_path.is_empty() {
         let file = match File::open(&cluster_path) {
@@ -243,12 +269,13 @@ fn parse_reads<P: AsRef<Path>>(
     window_size: u32,
     core: &Option<HashSet<String>>,
     neighbour: &Option<HashSet<String>>,
+    gzip_decoder: GzipDecoder,
 ) -> Vec<HAECRecord> {
     // Get fastq reads
     let spinner = get_parse_reads_spinner(None);
     let md = metadata(&reads_path).unwrap();
     if md.is_file() {
-        let reads = haec_io::get_reads(&reads_path, window_size, core, neighbour);
+        let reads = haec_io::get_reads(&reads_path, window_size, core, neighbour, gzip_decoder);
         set_parse_reads_spinner_finish(reads.len(), spinner);
         reads
     } else {
@@ -257,13 +284,14 @@ fn parse_reads<P: AsRef<Path>>(
             .unwrap()
             .filter_map(|p| p.ok().and_then(|path| path.to_str().map(|s| s.to_owned())))
             .filter(|s| s.ends_with(".fastq") || s.ends_with(".fastq.gz"))
-            .flat_map(|s| haec_io::get_reads(&s, window_size, core, neighbour))
+            .flat_map(|s| haec_io::get_reads(&s, window_size, core, neighbour, gzip_decoder))
             .collect();
         set_parse_reads_spinner_finish(reads.len(), spinner);
         reads
     }
 }
 
+#[cfg(feature = "inference")]
 fn correction_writer<U: AsRef<Path>>(
     reads: &[HAECRecord],
     output_path: U,
@@ -291,6 +319,7 @@ fn correction_writer<U: AsRef<Path>>(
     }
 }
 
+#[cfg(feature = "inference")]
 fn write_sequence<W: Write>(
     seq: &[u8],
     idx: Option<usize>,
@@ -316,6 +345,7 @@ fn write_sequence<W: Write>(
     Ok(())
 }
 
+#[cfg(feature = "inference")]
 fn prepare_cuda_devices(devices: &[usize]) -> Vec<usize> {
     // Try to read CUDA_VISIBLE_DEVICES
     if let Ok(cvd) = std::env::var("CUDA_VISIBLE_DEVICES") {

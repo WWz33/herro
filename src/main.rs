@@ -1,6 +1,11 @@
 use clap::{Args, Parser, Subcommand};
 
-use herro::{error_correction, generate_features, AlnMode};
+use herro::{AlnMode, GzipDecoder};
+
+#[cfg(feature = "inference")]
+use herro::error_correction;
+#[cfg(feature = "features")]
+use herro::generate_features;
 
 use jemallocator::Jemalloc;
 
@@ -16,8 +21,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[cfg(feature = "features")]
     #[command(about = "Subcommand used for generating features")]
     Features(FeatGenArgs),
+    #[cfg(feature = "inference")]
     #[command(about = "Subcommand used for error-correcting reads")]
     Inference(InferenceArgs),
 }
@@ -35,6 +42,7 @@ struct AlignmentsIO {
     write_alns: Option<String>,
 }
 
+#[cfg(feature = "features")]
 #[derive(Args)]
 struct FeatGenArgs {
     #[command(flatten)]
@@ -54,6 +62,14 @@ struct FeatGenArgs {
     )]
     feat_gen_threads: usize,
 
+    #[arg(
+        long,
+        value_enum,
+        default_value = "rapidgzip",
+        help = "Decoder for gzipped reads (default rapidgzip)"
+    )]
+    gzip_decoder: GzipDecoder,
+
     #[arg(help = "Path to the fastq reads (can be gzipped)")]
     reads: String,
 
@@ -61,6 +77,7 @@ struct FeatGenArgs {
     output: String,
 }
 
+#[cfg(feature = "inference")]
 #[derive(Args)]
 struct InferenceArgs {
     #[command(flatten)]
@@ -104,6 +121,14 @@ struct InferenceArgs {
     )]
     cluster : String,
 
+    #[arg(
+        long,
+        value_enum,
+        default_value = "rapidgzip",
+        help = "Decoder for gzipped reads (default rapidgzip)"
+    )]
+    gzip_decoder: GzipDecoder,
+
     #[arg(help = "Path to the fastq reads (can be gzipped)")]
     reads: String,
 
@@ -112,9 +137,16 @@ struct InferenceArgs {
 }
 
 fn main() {
+    // Disable cuBLASLt's process-wide heuristics cache; its lock serialises the per-GPU
+    // inference threads. libcublasLt reads this variable lazily on first use, so it must be
+    // set here, before any thread is spawned or any CUDA work is done.
+    #[cfg(feature = "inference")]
+    std::env::set_var("CUBLASLT_HEURISTICS_CACHE_CAPACITY", "0");
+
     let cli = Cli::parse();
 
     match cli.command {
+        #[cfg(feature = "features")]
         Commands::Features(args) => {
             let mode = match (args.alns.read_alns, args.alns.write_alns) {
                 (None, None) => AlnMode::None,
@@ -129,8 +161,10 @@ fn main() {
                 args.feat_gen_threads,
                 args.window_size,
                 mode,
+                args.gzip_decoder,
             );
         }
+        #[cfg(feature = "inference")]
         Commands::Inference(args) => {
             let mode = match (args.alns.read_alns, args.alns.write_alns) {
                 (None, None) => AlnMode::None,
@@ -149,6 +183,7 @@ fn main() {
                 args.devices,
                 args.batch_size,
                 mode,
+                args.gzip_decoder,
             );
         }
     }
